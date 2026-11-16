@@ -147,6 +147,22 @@ test('the button under /stats sends the admin a CSV of everyone', async () => {
   assert.ok(calls.some((c) => c.method === 'getChat'));
 });
 
+test('HIDDEN_IDS are left out of /stats and the saved messages', async () => {
+  const { env, calls, say } = await setup();
+  env.HIDDEN_IDS = '7';
+  env.DB.sqlite.exec("INSERT INTO kv (k, v) VALUES ('admin', '7'), ('log_messages', 'all')");
+  env.DB.sqlite.exec("INSERT INTO seen (chat_id, first, last) VALUES (9, '2026-10-09 10:00:00', '2026-10-09 10:00:00')");
+  await say('/today', { first_name: 'Owner', language_code: 'ru' });
+  await say('/stats');
+  const stats = calls.at(-1).body.text;
+  assert.match(stats, /Opened the bot: <b>1<\/b>/);
+  assert.match(stats, /Saved a student number: <b>0<\/b>/);
+  assert.match(stats, /Requests: 0 in 24 h/);
+  assert.match(stats, /Languages: —/);
+  await say('/messages');
+  assert.match(calls.at(-1).body.text, /No saved messages yet/);
+});
+
 test('messages are saved only after the admin turns it on', async () => {
   const { env, calls, say } = await setup();
   env.DB.sqlite.exec("INSERT INTO kv (k, v) VALUES ('admin', '7')");

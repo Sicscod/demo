@@ -397,7 +397,7 @@ async function showStatus(env, chatId) {
   const [updated, loadedAt, source, refresh, lastError, lastCheck, users, students, sessions] = await Promise.all([
     kvGet(env, 'tt_updated'), kvGet(env, 'tt_loaded_at'), kvGet(env, 'source_url'), kvGet(env, 'ms_refresh'),
     kvGet(env, 'last_error'), kvGet(env, 'last_check'),
-    env.DB.prepare('SELECT COUNT(*) AS n FROM users').first(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE ${notHidden(env)}`).first(),
     env.DB.prepare('SELECT COUNT(*) AS n FROM students').first(),
     env.DB.prepare('SELECT COUNT(*) AS n FROM sessions').first(),
   ]);
@@ -424,6 +424,14 @@ const csvCell = (v) => {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 
+// Telegram ids left out of /stats, the user CSV and the saved messages (the owner's own account), from HIDDEN_IDS.
+const hiddenIds = (env) => String(env.HIDDEN_IDS || '').split(/[\s,]+/).filter((id) => /^\d+$/.test(id));
+// SQL condition: `col` is not one of the hidden ids.
+const notHidden = (env, col = 'chat_id') => {
+  const ids = hiddenIds(env);
+  return ids.length ? `${col} NOT IN (${ids.join(', ')})` : '1';
+};
+
 // SQL: a stored UTC time shown in Astana time, e.g. '2026-10-10 12:26'
 const ASTANA = (col) => `strftime('%Y-%m-%d %H:%M', ${col}, '+${TZ_OFFSET_MIN} minutes')`;
 
@@ -431,7 +439,7 @@ const ASTANA = (col) => `strftime('%Y-%m-%d %H:%M', ${col}, '+${TZ_OFFSET_MIN} m
 // since profiles were added are looked up once with getChat.
 async function sendUserList(env, chatId) {
   const missing = await env.DB.prepare(
-    'SELECT seen.chat_id FROM seen LEFT JOIN people p ON p.chat_id = seen.chat_id WHERE p.name IS NULL LIMIT 40',
+    `SELECT seen.chat_id FROM seen LEFT JOIN people p ON p.chat_id = seen.chat_id WHERE p.name IS NULL AND ${notHidden(env, 'seen.chat_id')} LIMIT 40`,
   ).all();
   for (const { chat_id } of missing.results) {
     const chat = await tg(env, 'getChat', { chat_id });
@@ -446,7 +454,7 @@ async function sendUserList(env, chatId) {
        (SELECT action ${mine} GROUP BY action ORDER BY COUNT(*) DESC LIMIT 1) AS favourite,
        (SELECT COUNT(*) FROM events e WHERE e.chat_id = seen.chat_id AND e.action = 'reminder') AS reminded
      FROM seen LEFT JOIN people p ON p.chat_id = seen.chat_id LEFT JOIN users u ON u.chat_id = seen.chat_id
-     ORDER BY seen.first`,
+     WHERE ${notHidden(env, 'seen.chat_id')} ORDER BY seen.first`,
   ).all();
   const rows = [['telegram_id', 'username', 'name', 'student_number', 'reminders', 'language', 'premium', 'blocked_bot_astana',
     'first_seen_astana', 'last_seen_astana', 'requests', 'requests_7d', 'favourite', 'reminders_received']];
@@ -463,7 +471,8 @@ async function sendMessageLog(env, chatId) {
   const mode = await kvGet(env, 'log_messages');
   const { results } = await env.DB.prepare(
     `SELECT ${ASTANA('m.at')} AS at, m.chat_id, p.username, p.name, m.text
-     FROM messages m LEFT JOIN people p ON p.chat_id = m.chat_id ORDER BY m.at DESC LIMIT 5000`,
+     FROM messages m LEFT JOIN people p ON p.chat_id = m.chat_id
+     WHERE ${notHidden(env, 'm.chat_id')} ORDER BY m.at DESC LIMIT 5000`,
   ).all();
   if (!results.length) {
     return send(env, chatId, mode === 'other' || mode === 'all' ? 'No saved messages yet.'
@@ -482,7 +491,7 @@ async function showChatList(env, chatId, page, messageId) {
   const { results } = await env.DB.prepare(
     `SELECT m.chat_id, p.username, p.name, COUNT(*) AS n, max(m.at) AS lastAt
      FROM messages m LEFT JOIN people p ON p.chat_id = m.chat_id
-     GROUP BY m.chat_id ORDER BY lastAt DESC LIMIT ? OFFSET ?`,
+     WHERE ${notHidden(env, 'm.chat_id')} GROUP BY m.chat_id ORDER BY lastAt DESC LIMIT ? OFFSET ?`,
   ).bind(PER_PAGE + 1, page * PER_PAGE).all();
   const mode = (await kvGet(env, 'log_messages')) || 'off';
   if (!results.length && page === 0) {
@@ -572,34 +581,35 @@ const REQUEST = "action <> 'reminder'";
 
 async function showStats(env, chatId) {
   const q = (sql) => env.DB.prepare(sql);
+  const H = notHidden(env);
   const [r, actions, hours, days, langs, modules] = await Promise.all([
     q(`SELECT
-      (SELECT COUNT(*) FROM seen) AS started,
-      (SELECT COUNT(*) FROM users WHERE sid IS NOT NULL) AS saved,
-      (SELECT COUNT(*) FROM users WHERE sid IS NOT NULL AND remind = 1) AS reminders,
-      (SELECT COUNT(*) FROM seen WHERE first >= datetime('now', '-1 day')) AS newDay,
-      (SELECT COUNT(*) FROM seen WHERE first >= datetime('now', '-7 days')) AS newWeek,
-      (SELECT COUNT(*) FROM seen WHERE last >= datetime('now', '-1 day')) AS activeDay,
-      (SELECT COUNT(*) FROM seen WHERE last >= datetime('now', '-7 days')) AS activeWeek,
-      (SELECT COUNT(*) FROM seen WHERE last >= datetime('now', '-30 days')) AS activeMonth,
-      (SELECT COUNT(*) FROM seen WHERE first < datetime('now', '-7 days')) AS older,
-      (SELECT COUNT(*) FROM seen WHERE first < datetime('now', '-7 days') AND last >= datetime('now', '-7 days')) AS cameBack,
-      (SELECT COUNT(*) FROM people WHERE blocked IS NOT NULL) AS blocked,
-      (SELECT COUNT(*) FROM people WHERE premium = 1) AS premium,
-      (SELECT COUNT(*) FROM events WHERE ${REQUEST} AND at >= datetime('now', '-1 day')) AS reqDay,
-      (SELECT COUNT(*) FROM events WHERE ${REQUEST} AND ${WEEK}) AS reqWeek,
-      (SELECT COUNT(*) FROM events WHERE action = 'reminder' AND at >= datetime('now', '-1 day')) AS remDay,
-      (SELECT COUNT(*) FROM events WHERE action = 'reminder' AND ${WEEK}) AS remWeek,
-      (SELECT ${ASTANA('min(at)')} FROM events) AS since`).first(),
-    q(`SELECT action AS k, COUNT(*) AS n FROM events WHERE ${REQUEST} AND ${WEEK} GROUP BY action ORDER BY n DESC`).all(),
+      (SELECT COUNT(*) FROM seen WHERE ${H}) AS started,
+      (SELECT COUNT(*) FROM users WHERE ${H} AND sid IS NOT NULL) AS saved,
+      (SELECT COUNT(*) FROM users WHERE ${H} AND sid IS NOT NULL AND remind = 1) AS reminders,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND first >= datetime('now', '-1 day')) AS newDay,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND first >= datetime('now', '-7 days')) AS newWeek,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND last >= datetime('now', '-1 day')) AS activeDay,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND last >= datetime('now', '-7 days')) AS activeWeek,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND last >= datetime('now', '-30 days')) AS activeMonth,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND first < datetime('now', '-7 days')) AS older,
+      (SELECT COUNT(*) FROM seen WHERE ${H} AND first < datetime('now', '-7 days') AND last >= datetime('now', '-7 days')) AS cameBack,
+      (SELECT COUNT(*) FROM people WHERE ${H} AND blocked IS NOT NULL) AS blocked,
+      (SELECT COUNT(*) FROM people WHERE ${H} AND premium = 1) AS premium,
+      (SELECT COUNT(*) FROM events WHERE ${H} AND ${REQUEST} AND at >= datetime('now', '-1 day')) AS reqDay,
+      (SELECT COUNT(*) FROM events WHERE ${H} AND ${REQUEST} AND ${WEEK}) AS reqWeek,
+      (SELECT COUNT(*) FROM events WHERE ${H} AND action = 'reminder' AND at >= datetime('now', '-1 day')) AS remDay,
+      (SELECT COUNT(*) FROM events WHERE ${H} AND action = 'reminder' AND ${WEEK}) AS remWeek,
+      (SELECT ${ASTANA('min(at)')} FROM events WHERE ${H}) AS since`).first(),
+    q(`SELECT action AS k, COUNT(*) AS n FROM events WHERE ${H} AND ${REQUEST} AND ${WEEK} GROUP BY action ORDER BY n DESC`).all(),
     q(`SELECT strftime('%H', at, '+${TZ_OFFSET_MIN} minutes') AS k, COUNT(*) AS n FROM events
-       WHERE ${REQUEST} AND ${WEEK} GROUP BY k ORDER BY n DESC LIMIT 3`).all(),
+       WHERE ${H} AND ${REQUEST} AND ${WEEK} GROUP BY k ORDER BY n DESC LIMIT 3`).all(),
     q(`SELECT date(at, '+${TZ_OFFSET_MIN} minutes') AS k, COUNT(DISTINCT chat_id) AS n FROM events
-       WHERE ${REQUEST} AND ${WEEK} GROUP BY k ORDER BY k`).all(),
-    q("SELECT coalesce(nullif(lang, ''), '?') AS k, COUNT(*) AS n FROM people GROUP BY k ORDER BY n DESC LIMIT 5").all(),
+       WHERE ${H} AND ${REQUEST} AND ${WEEK} GROUP BY k ORDER BY k`).all(),
+    q(`SELECT coalesce(nullif(lang, ''), '?') AS k, COUNT(*) AS n FROM people WHERE ${H} GROUP BY k ORDER BY n DESC LIMIT 5`).all(),
     q(`SELECT s.code AS k, COUNT(DISTINCT u.sid) AS n FROM users u JOIN students st ON st.sid = u.sid,
        json_each(st.sessions) j JOIN sessions s ON s.id = j.value
-       WHERE s.code IS NOT NULL GROUP BY s.code ORDER BY n DESC LIMIT 5`).all(),
+       WHERE s.code IS NOT NULL AND ${notHidden(env, 'u.chat_id')} GROUP BY s.code ORDER BY n DESC LIMIT 5`).all(),
   ]);
   const list = ({ results }, label = (k) => k) => results.map((x) => `${esc(label(x.k))} ${x.n}`).join(' · ') || '—';
   return send(env, chatId, [
